@@ -2,11 +2,10 @@ import asyncio
 import os
 import aiohttp
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
-from aiogram.types import Message
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "FILL:token")
+TOKEN = os.getenv("BOT_TOKEN")
+API_URL = f"https://api.telegram.org/bot{TOKEN}"
+
 SOURCES = {
     "telegram": "https://t.me/{u}",
     "github": "https://api.github.com/users/{u}",
@@ -19,76 +18,76 @@ SOURCES = {
     "pinterest": "https://www.pinterest.com/{u}/",
     "vk": "https://vk.com/{u}",
 }
-
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-dp = Dispatcher()
 
-async def check(session: aiohttp.ClientSession, name: str, url: str) -> tuple[str, bool, int]:
+async def send_message(session, chat_id, text):
+    url = f"{API_URL}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
     try:
-        async with session.get(url, headers=HEADERS, allow_redirects=True,
-                               timeout=aiohttp.ClientTimeout(total=8)) as r:
-            code = r.status
+        await session.post(url, json=payload, timeout=10)
+    except Exception:
+        pass
+
+async def check_site(session, name, url):
+    try:
+        async with session.get(url, headers=HEADERS, allow_redirects=True, timeout=8) as r:
             if name == "telegram":
                 text = await r.text()
-                exists = "tgme_page_title" in text
-            elif name == "reddit":
-                exists = code == 200
-            else:
-                exists = code == 200
-            return name, exists, code
+                return name, "tgme_page_title" in text
+            return name, r.status == 200
     except Exception:
-        return name, False, 0
+        return name, False
 
-@dp.message(Command("start"))
-async def start(m: Message):
-    await m.reply(
-        "Пробив по юзернейму.\n\n"
-        "/check <username> — проверить по всем источникам\n"
-        "/check <username> <site> — один источник\n\n"
-        f"Источники: {', '.join(SOURCES)}"
-    )
+async def handle_update(session, update):
+    msg = update.get("message", {})
+    text = msg.get("text", "")
+    chat_id = msg.get("chat", {}).get("id")
+    
+    if not chat_id or not text:
+        return
 
-@dp.message(Command("check"))
-async def check_handler(m: Message):
-    parts = (m.text or "").split()
-    if len(parts) < 2:
-        return await m.reply("Использование: /check <username> [site]")
-    username = parts[1].lstrip("@")
-
-    if len(parts) >= 3:
-        site = parts[2].lower()
-        if site not in SOURCES:
-            return await m.reply(f"Неизвестный источник. Доступно: {', '.join(SOURCES)}")
-        targets = {site: SOURCES[site]}
-    else:
-        targets = SOURCES
-
-    status = await m.reply(f"🔎 Проверяю `{username}` по {len(targets)} источникам...")
-
-    async with aiohttp.ClientSession() as session:
-        tasks = [check(session, name, url.format(u=username))
-                 for name, url in targets.items()]
+    if text.startswith("/start"):
+        await send_message(session, chat_id, "Пробив по юзернейму.\n\nПиши: <code>/check username</code>")
+    
+    elif text.startswith("/check"):
+        parts = text.split()
+        if len(parts) < 2:
+            return await send_message(session, chat_id, "Формат: /check <username>")
+        
+        username = parts[1].lstrip("@")
+        await send_message(session, chat_id, f"🔎 Проверяю <code>{username}</code>...")
+        
+        tasks = [check_site(session, name, url.format(u=username)) for name, url in SOURCES.items()]
         results = await asyncio.gather(*tasks)
+        
+        found = [n for n, ok in results if ok]
+        if found:
+            links = "\n".join([f'• <a href="{SOURCES[n].format(u=username)}">{n}</a>' for n in found])
+            reply = f"✅ <b>Найдено:</b>\n{links}"
+        else:
+            reply = "❌ Ничего не найдено."
+        
+        await send_message(session, chat_id, reply)
 
-    found = [n for n, ok, _ in results if ok]
-    missing = [n for n, ok, _ in results if not ok]
-
-    lines = [f"<b>Пробив:</b> <code>{username}</code>\n"]
-    if found:
-        lines.append("✅ <b>Найдено:</b>")
-        for n in found:
-            lines.append(f'• <a href="{SOURCES[n].format(u=username)}">{n}</a>')
-    if missing:
-        lines.append("\n❌ <b>Не найдено:</b> " + ", ".join(missing))
-
-    await status.edit_text("\n".join(lines), parse_mode="HTML",
-                           disable_web_page_preview=True)
+async def poll_telegram(session):
+    offset = 0
+    while True:
+        try:
+            url = f"{API_URL}/getUpdates"
+            async with session.get(url, params={"offset": offset, "timeout": 30}, timeout=35) as r:
+                data = await r.json()
+                if data.get("ok"):
+                    for update in data.get("result", []):
+                        offset = update["update_id"] + 1
+                        asyncio.create_task(handle_update(session, update))
+        except Exception:
+            await asyncio.sleep(3)
 
 # --- Фейковый сервер для Render ---
 async def handle(request):
     return web.Response(text="Bot is alive")
 
-async def start_web_server():
+async def main():
     app = web.Application()
     app.router.add_get('/', handle)
     runner = web.AppRunner(app)
@@ -97,11 +96,8 @@ async def start_web_server():
     site = web.TCPSite(runner, '0.0.0.0', port)
     await site.start()
 
-async def main():
-    bot = Bot(BOT_TOKEN)
-    asyncio.create_task(start_web_server()) # Запускаем сервер в фоне
-    await dp.start_polling(bot)
-# -----------------------------------
+    async with aiohttp.ClientSession() as session:
+        await poll_telegram(session)
 
 if __name__ == "__main__":
     asyncio.run(main())
